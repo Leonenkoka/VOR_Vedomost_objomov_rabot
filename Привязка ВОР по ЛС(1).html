@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>ВОР из сметы — локальный редактор</title>
+<style>body{font:16px system-ui;background:#eef2f6;color:#203047;margin:0}main{max-width:900px;margin:40px auto;padding:24px;background:white;border-radius:12px}h1{font-size:26px}label{display:block;margin:12px 0}button{padding:12px 20px;background:#245c91;color:white;border:0;border-radius:6px;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;background:#f3f5f8;padding:16px}a{display:block;margin:8px 0}small{color:#526477}</style>
+<main>
+<h1>Ведомость объёмов работ</h1>
+<p>Локальная обработка ГРАНД-Сметы · версия 1.0</p>
+<div id="drop" tabindex="0" role="button" aria-label="Выбрать файлы" style="border:2px dashed #7895b2;border-radius:10px;padding:28px;text-align:center;cursor:pointer">
+<strong>Перетащите сюда файлы смет</strong>
+<p>или нажмите для выбора XML, GSF, GSFX</p>
+<input id="files" type="file" multiple accept=".xml,.gsf,.gsfx" hidden>
+<div id="selected">
+</div>
+</div>
+<button id="run">Обработать</button>
+<p>
+<small>Исходные файлы не изменяются. Результат — два XML. Сначала сохраните ВОР в ГРАНД-Смете как GSFX, затем откройте смету и проверьте ссылки.</small>
+</p>
+<div id="out">
+</div>
+<pre id="log" aria-live="polite">
+</pre>
+</main><script>
+'use strict';
+// Локальный инструмент. Рефакторинг проверенной версии 0.9.
+// Формат XML и внешних ссылок определяется требованиями ГРАНД-Сметы.
+// Слои: чтение -> модель XML -> построение ВОР -> привязка -> интерфейс.
+// Ни один слой преобразования не обращается к интерфейсу или сети.
+(() => {
+    const Xml = (() => {
+        const attr = (n, k) => n?.getAttribute(k), child = (n, k) => Array.from(n?.children || []).find(x => x.tagName === k), positions = d => Array.from(d.querySelectorAll('Position'));
+        const inactive = p => (attr(p, 'Options') || '').split(/\s+/).includes('Inactive') || attr(p, 'Inactive') === 'Yes';
+        const num = s => s == null || String(s).trim() === '' ? NaN : Number(String(s).replace(',', '.'));
+        // XML ГРАНД-Сметы использует десятичную запятую.
+        const fmt = n => String(Number(n.toPrecision(15))).replace(".", ",");
+        function scale(p) { const u = attr(p, 'Units') || '', m = /^(1000|100|10)(?![\d.,])\s*(\S.*)$/.exec(u); return m ? { factor: Number(m[1]), unit: m[2] } : { factor: 1, unit: u }; }
+        function appendComment(p, s) { if (s)
+            p.setAttribute('UserComment2', [attr(p, 'UserComment2'), s].filter(Boolean).join('\n')); }
+        function serialize(d) { return '<?xml version="1.0" encoding="utf-8"?>\n' + new XMLSerializer().serializeToString(d.documentElement); }
+        return { attr, child, positions, inactive, num, fmt, scale, appendComment, serialize };
+    })();
+    const { attr, child, positions, inactive, num, fmt, scale, appendComment, serialize } = Xml;
+    // 1. Входной формат: XML либо Data.xml из ZIP-контейнера.
+    const Input = (() => {
+        // ZIP: читаем центральный каталог, затем распаковываем только Data.xml.
+        // Поддерживаются обычные ZIP-архивы без шифрования и ZIP64.
+        async function extract(file) { const b = new Uint8Array(await file.arrayBuffer()); if (/\.xml$/i.test(file.name))
+            return b; const v = new DataView(b.buffer); let e = b.length - 22; while (e >= Math.max(0, b.length - 65557) && v.getUint32(e, true) !== 0x06054b50)
+            e--; if (e < Math.max(0, b.length - 65557))
+            throw Error('Не найден каталог ZIP'); let p = v.getUint32(e + 16, true); for (let i = 0; i < v.getUint16(e + 10, true); i++) {
+            if (v.getUint32(p, true) !== 0x02014b50)
+                throw Error('Повреждён каталог ZIP');
+            const len = v.getUint16(p + 28, true), name = new TextDecoder().decode(b.slice(p + 46, p + 46 + len));
+            if (name.toLowerCase() === 'data.xml') {
+                if (v.getUint16(p + 8, true) & 1)
+                    throw Error('Архив зашифрован');
+                const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), offset = v.getUint32(p + 42, true);
+                if (v.getUint32(offset, true) !== 0x04034b50)
+                    throw Error('Повреждён заголовок ZIP');
+                const start = offset + 30 + v.getUint16(offset + 26, true) + v.getUint16(offset + 28, true), data = b.slice(start, start + size);
+                if (method === 0)
+                    return data;
+                if (method === 8)
+                    return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+                throw Error('Неподдерживаемый метод сжатия');
+            }
+            p += 46 + len + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+        } throw Error('Data.xml не найден'); }
+        // Определяем кодировку по декларации XML, не предполагаем Windows-1251 всегда.
+        function parse(b) { let enc = b[0] === 255 && b[1] === 254 ? 'utf-16le' : b[0] === 254 && b[1] === 255 ? 'utf-16be' : (/encoding\s*=\s*["']([^"']+)/i.exec(new TextDecoder().decode(b.slice(0, 256)))?.[1] || 'utf-8'); const s = new TextDecoder(enc, { fatal: true }).decode(b); const d = new DOMParser().parseFromString(s, 'application/xml'); if (d.querySelector('parsererror') || d.documentElement.tagName !== 'Document')
+            throw Error('Некорректный XML сметы'); return d; }
+        return { read: async (file) => parse(await extract(file)) };
+    })();
+    // 2. Правила коэффициентов: общий каталог и примечания конкретной позиции.
+    const Coefficients = (() => {
+        // Читаем местные и общие коэффициенты одинаково, включая их обоснования.
+        // Отключённые коэффициенты помечаем явно: они не являются действующими.
+        function coefficientText(k) {
+            const labels = { OZ: 'ОЗП', EM: 'ЭМ', MT: 'МТ', PZ: 'ПЗ', TZ: 'ТЗ', TZM: 'ТЗМ' };
+            const values = Array.from(k.attributes).filter(a => a.name.startsWith('Value_')).map(a => (labels[a.name.slice(6)] || a.name.slice(6)) + '=' + a.value);
+            const desc = [attr(k, 'Caption'), attr(k, 'Code'), values.join('; ')].filter(Boolean).join(' — ');
+            return desc ? desc + ((attr(k, 'Options') || '').split(/\s+/).includes('Disabled') ? ' (отключён)' : '') : '';
+        }
+        // Списки ограничений в XML имеют вид «(0, 1, 5, 6)»; пробелы не мешают разбору.
+        const idList = s => new Set((s || '').match(/\d+/g) || []);
+        const restricted = (k, flag, links) => attr(k, flag) === 'No' || (attr(k, flag) !== 'Yes' && k.hasAttribute(links));
+        // Индексируем общий набор коэффициентов один раз, до обработки позиций.
+        // Каталог 2001 г. связывает идентификаторы групп с идентификаторами видов работ.
+        function globalCoefficients(root) {
+            const groupToVr = new Map();
+            for (const catalog of root.querySelectorAll('VidRab_Catalog > Vids_Rab')) {
+                if (attr(catalog, 'Type') !== 'Виды работ 2001г')
+                    continue;
+                for (const g of catalog.querySelectorAll('VidRab_Group')) {
+                    const id = attr(g, 'ID');
+                    if (!groupToVr.has(id))
+                        groupToVr.set(id, new Set());
+                    for (const v of g.querySelectorAll('Vid_Rab'))
+                        groupToVr.get(id).add(attr(v, 'ID'));
+                }
+            }
+            return Array.from(child(root, 'Koefficients')?.querySelectorAll('K') || []).map(k => ({
+                text: coefficientText(k),
+                chapters: restricted(k, 'AllChapters', 'ChaptersLinks') ? idList(attr(k, 'ChaptersLinks')) : null,
+                vr: restricted(k, 'AllVidRabs', 'VrGroupsLinks') ? new Set(Array.from(idList(attr(k, 'VrGroupsLinks'))).flatMap(id => groupToVr.has(id) ? Array.from(groupToVr.get(id)) : [id])) : null
+            }));
+        }
+        // Общий коэффициент добавляем только при совпадении ограничений раздела и вида работ.
+        // Местный коэффициент переносим независимо от общих.
+        function addCoefficients(p, globals) {
+            const local = Array.from(child(p, 'Koefficients')?.querySelectorAll('K') || []).map(coefficientText).filter(Boolean);
+            const chapter = attr(p.closest('Chapter'), 'SysID'), vr = attr(p, 'Vr2001');
+            const common = globals.filter(k => k.text && (!k.chapters || k.chapters.has(chapter)) && (!k.vr || k.vr.has(vr))).map(k => k.text);
+            if (local.length)
+                appendComment(p, 'Местные коэффициенты:\n' + local.join('\n'));
+            if (common.length)
+                appendComment(p, 'Общие коэффициенты:\n' + common.join('\n'));
+            return { local: local.length, common: common.length };
+        }
+        return { compile: globalCoefficients, apply: addCoefficients };
+    })();
+    // 3. Арифметические выражения. При сомнении оставляем сохранённый объём.
+    const Formulas = (() => {
+        // Переносим арифметические формулы в натуральные единицы.
+        // Ссылки на ресурсы и таблицы исходной сметы в ВОР могут отсутствовать.
+        // Для таких выражений сохраняем проверенный числовой объём.
+        function vorFormula(q, factor, natural) {
+            const raw = attr(q, 'Fx') || '', ku = num(attr(q, 'KUnit')), km = num(attr(q, 'KMult'));
+            const expr = raw.replace(/^=/, '').trim();
+            const clean = expr.replace(/\{[^{}]*\}/g, '');
+            if (!clean || !/^[0-9.,+*/^%()\s-]+$/.test(clean) || child(q, 'CalcRows') || (Number.isFinite(km) && km !== 1))
+                return '=' + fmt(natural);
+            const multiplier = factor / (raw.startsWith('=') && Number.isFinite(ku) && ku !== 0 ? ku : 1);
+            // Проверяем арифметику без eval: рекурсивный разбор чисел и операторов.
+            try {
+                const tokens = clean.match(/\d+(?:[.,]\d+)?|[+*/^%()-]/g) || [];
+                let i = 0;
+                function atom() { let t = tokens[i++]; if (t === '+' || t === '-')
+                    return (t === '-' ? -1 : 1) * atom(); if (t === '(') {
+                    let n = sum();
+                    if (tokens[i++] !== ')')
+                        throw Error();
+                    return n;
+                } if (!t || !/^\d/.test(t))
+                    throw Error(); return num(t); }
+                function product() { let n = atom(); while (tokens[i] === '*' || tokens[i] === '/') {
+                    let op = tokens[i++], v = atom();
+                    n = op === '*' ? n * v : n / v;
+                } return n; }
+                function sum() { let n = product(); while (tokens[i] === '+' || tokens[i] === '-') {
+                    let op = tokens[i++], v = product();
+                    n = op === '+' ? n + v : n - v;
+                } return n; }
+                if (tokens.join('') !== clean.replace(/\s/g, ''))
+                    throw Error();
+                const v = sum() * multiplier;
+                if (i !== tokens.length || !Number.isFinite(v) || Math.abs(v - natural) > 1e-10 * Math.max(1, Math.abs(natural)))
+                    throw Error();
+                return '=' + (multiplier === 1 ? expr : '(' + expr + ')*' + fmt(multiplier));
+            }
+            catch {
+                return '=' + fmt(natural);
+            }
+        }
+        return { forVolume: vorFormula };
+    })();
+    // 4. Согласование идентификаторов и обратная привязка документов.
+    const References = (() => {
+        // Идентификаторы назначаются один раз в исходной копии, до клонирования ВОР.
+        function identifiers(ps) { const used = new Set(); for (const p of ps) {
+            const id = attr(p, 'Identifier');
+            if (id) {
+                if (used.has(id.toUpperCase()))
+                    throw Error('Повторный Identifier: ' + id);
+                used.add(id.toUpperCase());
+            }
+        } let i = 1; for (const p of ps) {
+            if (!attr(p, 'Identifier')) {
+                while (used.has('Ф' + i))
+                    i++;
+                const id = 'Ф' + i++;
+                used.add(id.toUpperCase());
+                p.setAttribute('Identifier', id);
+            }
+        } }
+        // Формируем ссылку на будущий GSFX ВОР. Строка расчёта содержит натуральный объём.
+        // В смете сохраняем исходный Result, а формулу переводим на объём ВОР.
+        // Знак «=» в ГРАНД-Смете применяет KUnit автоматически.
+        function link(src, vor, name, report) {
+            const map = new Map(positions(vor).map(p => [attr(p, 'Identifier'), p]));
+            let count = 0;
+            for (const p of positions(src)) {
+                const t = map.get(attr(p, 'Identifier')), q = child(p, 'Quantity');
+                if (!t || !q)
+                    continue;
+                const natural = attr(child(t, 'Quantity'), 'Result'), original = attr(q, 'Result');
+                const factor = scale(p).factor, ku = num(attr(q, 'KUnit')), km = num(attr(q, 'KMult'));
+                // Сохраняем прежнюю формулу в примечании для проверки.
+                appendComment(p, 'Исходная формула: ' + (attr(q, 'Fx') || ''));
+                // Если кратность KUnit отличается от единицы расценки, не угадываем пересчёт.
+                if ((factor !== 1 && ku !== factor) || (factor === 1 && Number.isFinite(ku) && ku !== 1) || (Number.isFinite(km) && km !== 1)) {
+                    report('Ссылка без замены формулы: ' + attr(p, 'Identifier') + ' (нестандартная кратность)');
+                }
+                else {
+                    q.setAttribute('Fx', '=' + natural);
+                    p.setAttribute('Quantity', original);
+                }
+                let rows = child(q, 'CalcRows');
+                if (!rows) {
+                    rows = src.createElement('CalcRows');
+                    q.appendChild(rows);
+                }
+                const url = encodeURI('grand://GS.Files.MySmeta/' + name + '_ВОР.gsfx') + '?ID=' + encodeURIComponent(attr(t, 'Identifier'));
+                if (!Array.from(rows.children).some(x => attr(x, 'ExternalLink') === url)) {
+                    const item = src.createElement('Item');
+                    for (const [k, v] of Object.entries({ Caption: attr(t, 'Caption') || '', Units: attr(t, 'Units') || '', UserComment1: attr(t, 'UserComment1') || '', ExternalLink: url, Value: natural, LinkedPosNumber: attr(t, 'Number') || '' }))
+                        item.setAttribute(k, v);
+                    if (q.hasAttribute('Precision'))
+                        item.setAttribute('Precision', attr(q, 'Precision'));
+                    rows.appendChild(item);
+                }
+                count++;
+            }
+            src.documentElement.removeAttribute('GrandSmetaSign');
+            report('Создано строк внешней привязки: ' + count);
+        }
+        return { assign: identifiers, connect: link };
+    })();
+    // 5. Построение ведомости. Сначала выбираем допустимые строки, затем
+    // формируем их представление в натуральных единицах. Смета не упрощается.
+    const VolumeDocument = (() => {
+        const ALLOWED_SECTIONS = new Set(['Properties', 'GsDocSignatures', 'DocDates', 'Koefficients', 'VidRab_Catalog', 'Chapters']);
+        const VOLUME_TYPE = '{2B0470FD-477C-4359-9F34-EEBE36B7D350}';
+        function newDocument(source) {
+            const result = source.cloneNode(true);
+            const root = result.documentElement;
+            root.removeAttribute('GrandSmetaSign');
+            root.setAttribute('DocumentType', VOLUME_TYPE);
+            for (const element of [...root.children]) {
+                if (!ALLOWED_SECTIONS.has(element.tagName))
+                    element.remove();
+            }
+            return result;
+        }
+        // Возвращаем сведения о строке, если её можно перенести в ведомость.
+        function readRow(p, report) {
+            if (inactive(p))
+                return null;
+            const id = attr(p, 'Identifier');
+            const q = child(p, 'Quantity');
+            const value = num(attr(q, 'Result'));
+            if (!q || !Number.isFinite(value)) {
+                report('Пропуск ' + id + ': отсутствует числовой Result');
+                return null;
+            }
+            const { factor, unit } = scale(p);
+            const natural = value * factor;
+            if (!Number.isFinite(natural))
+                throw Error('Некорректный объём ' + id);
+            return { p, id, q, factor, unit, natural };
+        }
+        function classify(p) {
+            const code = attr(p, 'Code') || '';
+            if (/^(ГЭСН|ТЕР|ФЕР)/i.test(code))
+                p.setAttribute('PositionType', 'Tzr');
+            else if (/^(ТЦ_[678]|ФСБЦ-[67])/i.test(code))
+                p.setAttribute('PositionType', 'Equip');
+            else if (/^(ТЦ_|ФСБЦ-)/i.test(code))
+                p.setAttribute('PositionType', 'Mat');
+        }
+        // Форматирование одной строки ВОР без воздействия на строку сметы.
+        function writeRow(row, globals, stats, report) {
+            const { p, id, q, factor, unit, natural } = row;
+            if (p.hasAttribute('SlaveRow')) {
+                p.removeAttribute('SlaveRow');
+                stats.unsubordinated++;
+            }
+            const formula = Formulas.forVolume(q, factor, natural);
+            if (formula === '=' + fmt(natural) && attr(q, 'Fx') && attr(q, 'Fx') !== formula) {
+                report('Числовой объём вместо зависимой или округлённой формулы: ' + id);
+            }
+            p.setAttribute('Units', unit);
+            q.setAttribute('Result', fmt(natural));
+            q.setAttribute('Fx', formula);
+            for (const key of ['KUnit', 'KMult', 'Precision'])
+                q.removeAttribute(key);
+            for (const element of [...q.children])
+                element.remove();
+            p.setAttribute('Quantity', formula.slice(1));
+            appendComment(p, attr(p, 'Comment'));
+            const coeff = Coefficients.apply(p, globals);
+            stats.local += coeff.local;
+            stats.common += coeff.common;
+            classify(p);
+            for (const element of [...p.children])
+                if (element !== q)
+                    element.remove();
+            stats.count++;
+        }
+        function build(source, report) {
+            if (!source.querySelector('Chapters'))
+                throw Error('Нет разделов Chapters');
+            References.assign(positions(source));
+            const result = newDocument(source);
+            const globals = Coefficients.compile(result.documentElement);
+            const stats = { count: 0, skipped: 0, local: 0, common: 0, unsubordinated: 0 };
+            for (const p of positions(result)) {
+                const row = readRow(p, report);
+                if (row)
+                    writeRow(row, globals, stats, report);
+                else {
+                    p.remove();
+                    stats.skipped++;
+                }
+            }
+            return { result, stats };
+        }
+        return { build };
+    })();
+    // 6. Один входной файл -> два выходных XML. Здесь соединяются слои.
+    async function processFile(file, report) {
+        const source = await Input.read(file);
+        const name = file.name.replace(/\.(gsfx?|xml)$/i, '');
+        const { result, stats } = VolumeDocument.build(source, report);
+        report(`${name}: ВОР ${stats.count} поз., исключено ${stats.skipped}.`);
+        report(`Снято подчинение в ВОР: ${stats.unsubordinated} поз.`);
+        report(`Перенесено коэффициентов в примечания: местных ${stats.local}, общих ${stats.common} (с учётом повторения по позициям).`);
+        References.connect(source, result, name, report);
+        return [
+            { name: name + '_ВОР.xml', text: serialize(result) },
+            { name: name + '_Смета.xml', text: serialize(source) }
+        ];
+    }
+    // 7. Интерфейс отвечает только за выбор файлов, запуск и выдачу результатов.
+    const $ = id => document.getElementById(id);
+    const log = s => { $('log').textContent += s + '\n'; };
+    function download(name, bytes) { const a = document.createElement('a'); a.textContent = 'Скачать ' + name; a.download = name; a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/xml;charset=utf-8' })); $('out').append(a); }
+    // Оба способа выбора используют один список файлов; перетаскивание не открывает файл в браузере.
+    let selected = [];
+    function selectFiles(files) { selected = Array.from(files).filter(f => /\.(gsfx?|xml)$/i.test(f.name)); $('selected').textContent = selected.length ? selected.map(f => f.name).join(' · ') : 'Нет подходящих файлов'; }
+    const drop = $('drop');
+    drop.onclick = e => { if (e.target !== $('files'))
+        $('files').click(); };
+    drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        $('files').click();
+    } };
+    $('files').onchange = () => selectFiles($('files').files);
+    for (const event of ['dragover', 'drop'])
+        window.addEventListener(event, e => e.preventDefault());
+    drop.ondragover = e => { e.preventDefault(); drop.style.background = '#e3eef9'; };
+    drop.ondragleave = () => drop.style.background = '';
+    drop.ondrop = e => { e.preventDefault(); drop.style.background = ''; selectFiles(e.dataTransfer.files); };
+    $('run').onclick = async () => {
+        const files = [...selected];
+        if (!files.length) {
+            log('Выберите файлы.');
+            return;
+        }
+        $('run').disabled = true;
+        $('log').textContent = '';
+        for (const a of $('out').querySelectorAll('a'))
+            URL.revokeObjectURL(a.href);
+        $('out').replaceChildren();
+        let ok = 0;
+        try {
+            for (const file of files) {
+                try {
+                    for (const output of await processFile(file, log))
+                        download(output.name, output.text);
+                    ok++;
+                }
+                catch (e) {
+                    log(file.name + ': ОШИБКА — ' + e.message);
+                }
+            }
+            log(`Готово: ${ok} из ${files.length}.`);
+        }
+        finally {
+            $('run').disabled = false;
+        }
+    };
+})();
+</script>
+</html>
